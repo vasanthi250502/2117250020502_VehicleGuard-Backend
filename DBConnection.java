@@ -6,18 +6,25 @@ import java.sql.SQLException;
 
 public final class DBConnection {
 
-    private static final String URL =
-            "jdbc:mysql://localhost:3306/vehicle_guard";
-
-    private static final String USER = "root";
-
-    // Enter your actual MySQL root password here.
-    private static final String PASSWORD = "Vindhiya7";
-
     private DBConnection() {
     }
 
     public static Connection getConnection() throws SQLException {
+
+        String host = System.getenv("MYSQLHOST");
+        String port = System.getenv("MYSQLPORT");
+        String database = System.getenv("MYSQLDATABASE");
+        String user = System.getenv("MYSQLUSER");
+        String password = System.getenv("MYSQLPASSWORD");
+
+        if (host == null) host = "localhost";
+        if (port == null) port = "3306";
+        if (database == null) database = "vehicle_guard";
+        if (user == null) user = "root";
+        if (password == null) password = "";
+
+        String url = "jdbc:mysql://" + host + ":" + port + "/" +
+                database + "?useSSL=false&allowPublicKeyRetrieval=true";
 
         try {
             Class.forName("com.mysql.cj.jdbc.Driver");
@@ -25,6 +32,6 @@ public final class DBConnection {
             throw new SQLException("MySQL JDBC Driver not found!", e);
         }
 
-        return DriverManager.getConnection(URL, USER, PASSWORD);
+        return DriverManager.getConnection(url, user, password);
     }
 }
