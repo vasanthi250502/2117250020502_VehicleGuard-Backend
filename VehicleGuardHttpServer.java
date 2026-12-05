@@ -4,275 +4,243 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.rmi.registry.LocateRegistry;
-import java.rmi.registry.Registry;
 import java.util.List;
-import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import com.vehicleguard.database.VehicleEventDAO;
 import com.vehicleguard.model.VehicleEvent;
-import com.vehicleguard.rmi.VehicleRemote;
-import com.vehicleguard.server.ESP32Connection;
 
 public class VehicleGuardHttpServer {
 
-    private static VehicleRemote remote;
-    private static ESP32Connection esp32;
+    private static volatile VehicleEvent latestEvent = null;
+    private static volatile boolean connected = false;
 
     private static final VehicleEventDAO dao = new VehicleEventDAO();
 
-    private static boolean connected = false;
+    public static void main(String[] args) throws Exception {
 
-    public static void main(String[] args) {
+        String portValue = System.getenv("PORT");
+        int port = (portValue == null) ? 8080 : Integer.parseInt(portValue);
 
-        try {
-            // Connect to the existing RMI server
-            Registry registry =
-                    LocateRegistry.getRegistry("localhost", 1099);
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress("0.0.0.0", port), 0);
 
-            remote = (VehicleRemote)
-                    registry.lookup("VehicleGuardService");
+        server.createContext("/api/live", VehicleGuardHttpServer::sendLiveData);
+        server.createContext("/api/events", VehicleGuardHttpServer::sendEvents);
+        server.createContext("/api/events/export.csv", VehicleGuardHttpServer::exportCSV);
+        server.createContext("/api/esp32/data", VehicleGuardHttpServer::receiveESP32Data);
+        server.createContext("/api/esp32/connect", VehicleGuardHttpServer::connectESP32);
+        server.createContext("/api/esp32/disconnect", VehicleGuardHttpServer::disconnectESP32);
 
-            System.out.println("RMI connection successful!");
+        server.setExecutor(null);
+        server.start();
 
-            // Start HTTP server
-            HttpServer server =
-                    HttpServer.create(new InetSocketAddress(8080), 0);
-
-            server.createContext("/api/", VehicleGuardHttpServer::handleRequest);
-
-            server.setExecutor(Executors.newCachedThreadPool());
-            server.start();
-
-            System.out.println("VehicleGuard website backend started!");
-            System.out.println("Open your browser at http://localhost:8080");
-
-        } catch (Exception e) {
-            System.err.println("SERVER START FAILED: " + e.getMessage());
-            e.printStackTrace();
-        }
+        System.out.println("VehicleGuard HTTP Server started on port " + port);
     }
 
-    private static void handleRequest(HttpExchange exchange)
+    private static void addHeaders(HttpExchange exchange) {
+
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+    }
+
+    private static void sendResponse(HttpExchange exchange, int status, String response)
             throws IOException {
 
-        exchange.getResponseHeaders().set(
-                "Access-Control-Allow-Origin", "*");
+        addHeaders(exchange);
 
-        exchange.getResponseHeaders().set(
-                "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-
-        exchange.getResponseHeaders().set(
-                "Access-Control-Allow-Headers", "Content-Type");
-
-        String path = exchange.getRequestURI().getPath();
-        String method = exchange.getRequestMethod();
-
-        if (method.equalsIgnoreCase("OPTIONS")) {
+        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
             exchange.sendResponseHeaders(204, -1);
             exchange.close();
             return;
         }
 
-        try {
+        byte[] data = response.getBytes(StandardCharsets.UTF_8);
 
-            if (path.equals("/api/live") && method.equals("GET")) {
-                sendLiveData(exchange);
-            }
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.sendResponseHeaders(status, data.length);
 
-            else if (path.equals("/api/events") && method.equals("GET")) {
-                sendEvents(exchange);
-            }
-
-            else if (path.equals("/api/esp32/connect")
-                    && method.equals("POST")) {
-                connectESP32(exchange);
-            }
-
-            else if (path.equals("/api/esp32/disconnect")
-                    && method.equals("POST")) {
-                disconnectESP32(exchange);
-            }
-
-            else if (path.equals("/api/events/export.csv")
-                    && method.equals("GET")) {
-                exportCSV(exchange);
-            }
-
-            else {
-                sendJson(exchange, 404,
-                        "{\"message\":\"Endpoint not found\"}");
-            }
-
-        } catch (Exception e) {
-            e.printStackTrace();
-
-            sendJson(exchange, 500,
-                    "{\"message\":\"Server error\"}");
+        try (OutputStream output = exchange.getResponseBody()) {
+            output.write(data);
         }
     }
 
-    private static void sendLiveData(HttpExchange exchange)
-            throws Exception {
+    private static void sendLiveData(HttpExchange exchange) throws IOException {
 
-        VehicleEvent event = remote.getLatestReading();
-
-        if (event == null) {
-            sendJson(exchange, 200,
-                    "{\"distance\":0,"
-                    + "\"vehicleStatus\":\"WAITING\","
-                    + "\"riskLevel\":\"WAITING\","
-                    + "\"ledStatus\":\"OFF\","
-                    + "\"connected\":" + connected + "}");
+        if (latestEvent == null) {
+            sendResponse(exchange, 200,
+                    "{\"success\":true,\"status\":\"WAITING\",\"message\":\"Waiting for ESP32 data\"}");
             return;
         }
 
+        VehicleEvent event = latestEvent;
+
         String json = "{"
+                + "\"success\":true,"
                 + "\"distance\":" + event.getDistance() + ","
                 + "\"vehicleStatus\":\"" + escape(event.getVehicleStatus()) + "\","
                 + "\"riskLevel\":\"" + escape(event.getRiskLevel()) + "\","
-                + "\"ledStatus\":\"" + escape(event.getLedStatus()) + "\","
-                + "\"connected\":" + connected
+                + "\"buzzerStatus\":\"" + escape(event.getBuzzerStatus()) + "\","
+                + "\"ledStatus\":\"" + escape(event.getLedStatus()) + "\""
                 + "}";
 
-        sendJson(exchange, 200, json);
+        sendResponse(exchange, 200, json);
     }
 
-    private static void sendEvents(HttpExchange exchange)
-            throws IOException {
-
-        List<VehicleEvent> events = dao.getAllEvents();
-
-        StringBuilder json = new StringBuilder("[");
-        boolean first = true;
-
-        for (VehicleEvent event : events) {
-
-            if (!first) {
-                json.append(",");
-            }
-
-            first = false;
-
-            json.append("{")
-                .append("\"eventId\":").append(event.getEventId()).append(",")
-                .append("\"distance\":").append(event.getDistance()).append(",")
-                .append("\"vehicleStatus\":\"")
-                .append(escape(event.getVehicleStatus())).append("\",")
-                .append("\"riskLevel\":\"")
-                .append(escape(event.getRiskLevel())).append("\",")
-                .append("\"ledStatus\":\"")
-                .append(escape(event.getLedStatus())).append("\",")
-                .append("\"eventTime\":\"")
-                .append(event.getEventTime() == null
-                        ? ""
-                        : escape(event.getEventTime().toString()))
-                .append("\"}");
-        }
-
-        json.append("]");
-
-        sendJson(exchange, 200, json.toString());
-    }
-
-    private static void connectESP32(HttpExchange exchange)
-            throws IOException {
+    private static void sendEvents(HttpExchange exchange) throws IOException {
 
         try {
-            if (!connected) {
-                esp32 = new ESP32Connection(remote);
-                esp32.connect("COM3");
-                connected = true;
+            List<VehicleEvent> events = dao.getAllEvents();
+
+            StringBuilder json = new StringBuilder("[");
+            boolean first = true;
+
+            for (VehicleEvent event : events) {
+
+                if (!first) {
+                    json.append(",");
+                }
+
+                first = false;
+
+                json.append("{")
+                    .append("\"eventId\":").append(event.getEventId()).append(",")
+                    .append("\"distance\":").append(event.getDistance()).append(",")
+                    .append("\"vehicleStatus\":\"").append(escape(event.getVehicleStatus())).append("\",")
+                    .append("\"riskLevel\":\"").append(escape(event.getRiskLevel())).append("\",")
+                    .append("\"buzzerStatus\":\"").append(escape(event.getBuzzerStatus())).append("\",")
+                    .append("\"ledStatus\":\"").append(escape(event.getLedStatus())).append("\",")
+                    .append("\"eventTime\":\"").append(escape(String.valueOf(event.getEventTime()))).append("\"")
+                    .append("}");
             }
 
-            sendJson(exchange, 200,
-                    "{\"connected\":true,"
-                    + "\"message\":\"ESP32 connection requested\"}");
+            json.append("]");
+            sendResponse(exchange, 200, json.toString());
 
         } catch (Exception e) {
-            connected = false;
-
-            sendJson(exchange, 500,
-                    "{\"connected\":false,"
-                    + "\"message\":\"ESP32 connection failed\"}");
+            sendResponse(exchange, 500,
+                    "{\"success\":false,\"message\":\"Unable to fetch events\"}");
         }
     }
 
-    private static void disconnectESP32(HttpExchange exchange)
-            throws IOException {
+    private static void receiveESP32Data(HttpExchange exchange) throws IOException {
+
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405,
+                    "{\"success\":false,\"message\":\"Use POST method\"}");
+            return;
+        }
 
         try {
-            if (esp32 != null) {
-                esp32.disconnect();
-                esp32 = null;
-            }
+            String body = new String(
+                    exchange.getRequestBody().readAllBytes(),
+                    StandardCharsets.UTF_8);
 
-            connected = false;
+            float distance = Float.parseFloat(getValue(body, "distance"));
+            String status = getValue(body, "vehicleStatus");
+            String risk = getValue(body, "riskLevel");
+            String led = getValue(body, "ledStatus");
+            String buzzer = getValue(body, "buzzerStatus");
 
-            sendJson(exchange, 200,
-                    "{\"connected\":false,"
-                    + "\"message\":\"ESP32 disconnected\"}");
+            if (status == null) status = "UNKNOWN";
+            if (risk == null) risk = "LOW";
+            if (led == null) led = "OFF";
+            if (buzzer == null) buzzer = "OFF";
+
+            VehicleEvent event = new VehicleEvent(
+                    distance, status, risk, buzzer, led);
+
+            latestEvent = event;
+            connected = true;
+
+            boolean saved = dao.saveEvent(event);
+
+            sendResponse(exchange, 200,
+                    "{\"success\":true,\"saved\":" + saved
+                    + ",\"message\":\"ESP32 data received successfully\"}");
 
         } catch (Exception e) {
-            sendJson(exchange, 500,
-                    "{\"connected\":false,"
-                    + "\"message\":\"Disconnect failed\"}");
+            sendResponse(exchange, 400,
+                    "{\"success\":false,\"message\":\"Invalid ESP32 data\"}");
         }
     }
 
-    private static void exportCSV(HttpExchange exchange)
-            throws IOException {
+    private static String getValue(String json, String key) {
 
-        List<VehicleEvent> events = dao.getAllEvents();
+        Pattern pattern = Pattern.compile(
+                "\"" + Pattern.quote(key) + "\"\\s*:\\s*(?:\"([^\"]*)\"|([-+]?\\d+(?:\\.\\d+)?))");
 
-        StringBuilder csv = new StringBuilder();
+        Matcher matcher = pattern.matcher(json);
 
-        csv.append("Event ID,Distance (cm),Vehicle Status,")
-           .append("Risk Level,LED Status,Event Time\n");
-
-        for (VehicleEvent event : events) {
-
-            csv.append(event.getEventId()).append(",")
-               .append(event.getDistance()).append(",")
-               .append("DANGER,HIGH,RED,")
-               .append(event.getEventTime() == null
-                       ? ""
-                       : escape(event.getEventTime().toString()))
-               .append("\n");
+        if (matcher.find()) {
+            return matcher.group(1) != null
+                    ? matcher.group(1)
+                    : matcher.group(2);
         }
 
-        byte[] data = csv.toString().getBytes(StandardCharsets.UTF_8);
-
-        exchange.getResponseHeaders().set(
-                "Content-Type", "text/csv; charset=UTF-8");
-
-        exchange.getResponseHeaders().set(
-                "Content-Disposition",
-                "attachment; filename=\"VehicleGuard_History.csv\"");
-
-        exchange.sendResponseHeaders(200, data.length);
-
-        try (OutputStream os = exchange.getResponseBody()) {
-            os.write(data);
-        }
+        return null;
     }
 
-    private static void sendJson(
-            HttpExchange exchange, int status, String json)
-            throws IOException {
+    private static void connectESP32(HttpExchange exchange) throws IOException {
 
-        byte[] data = json.getBytes(StandardCharsets.UTF_8);
+        connected = true;
 
-        exchange.getResponseHeaders().set(
-                "Content-Type", "application/json; charset=UTF-8");
+        sendResponse(exchange, 200,
+                "{\"success\":true,\"connected\":true}");
+    }
 
-        exchange.sendResponseHeaders(status, data.length);
+    private static void disconnectESP32(HttpExchange exchange) throws IOException {
 
-        try (OutputStream os = exchange.getResponseBody()) {
-            os.write(data);
+        connected = false;
+
+        sendResponse(exchange, 200,
+                "{\"success\":true,\"connected\":false}");
+    }
+
+    private static void exportCSV(HttpExchange exchange) throws IOException {
+
+        try {
+            List<VehicleEvent> events = dao.getAllEvents();
+
+            StringBuilder csv = new StringBuilder();
+
+            csv.append("Event ID,Distance,Vehicle Status,Risk Level,Buzzer,LED,Event Time\n");
+
+            for (VehicleEvent event : events) {
+
+                csv.append(event.getEventId()).append(",")
+                   .append(event.getDistance()).append(",")
+                   .append(event.getVehicleStatus()).append(",")
+                   .append(event.getRiskLevel()).append(",")
+                   .append(event.getBuzzerStatus()).append(",")
+                   .append(event.getLedStatus()).append(",")
+                   .append(event.getEventTime()).append("\n");
+            }
+
+            addHeaders(exchange);
+
+            byte[] data = csv.toString().getBytes(StandardCharsets.UTF_8);
+
+            exchange.getResponseHeaders().set(
+                    "Content-Type", "text/csv; charset=UTF-8");
+
+            exchange.getResponseHeaders().set(
+                    "Content-Disposition", "attachment; filename=vehicle_events.csv");
+
+            exchange.sendResponseHeaders(200, data.length);
+
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(data);
+            }
+
+        } catch (Exception e) {
+            sendResponse(exchange, 500,
+                    "{\"success\":false,\"message\":\"CSV export failed\"}");
         }
     }
 
@@ -283,8 +251,6 @@ public class VehicleGuardHttpServer {
         }
 
         return value.replace("\\", "\\\\")
-                    .replace("\"", "\\\"")
-                    .replace("\n", "\\n")
-                    .replace("\r", "\\r");
+                    .replace("\"", "\\\"");
     }
 }
