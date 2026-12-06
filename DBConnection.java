@@ -23,8 +23,8 @@ public final class DBConnection {
         if (user == null) user = "root";
         if (password == null) password = "";
 
-        String url = "jdbc:mysql://" + host + ":" + port + "/" +
-                database + "?useSSL=false&allowPublicKeyRetrieval=true";
+        String url = "jdbc:mysql://" + host + ":" + port + "/"
+                + database + "?useSSL=false&allowPublicKeyRetrieval=true";
 
         try {
             Class.forName("com.mysql.cj.jdbc.Driver");
