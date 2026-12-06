@@ -11,25 +11,30 @@ public final class DBConnection {
 
     public static Connection getConnection() throws SQLException {
 
-        String host = System.getenv("MYSQLHOST");
-        String port = System.getenv("MYSQLPORT");
-        String database = System.getenv("MYSQLDATABASE");
-        String user = System.getenv("MYSQLUSER");
-        String password = System.getenv("MYSQLPASSWORD");
+        String host = System.getenv("DB_HOST");
+        String port = System.getenv("DB_PORT");
+        String database = System.getenv("DB_NAME");
+        String user = System.getenv("DB_USER");
+        String password = System.getenv("DB_PASSWORD");
 
-        if (host == null) host = "localhost";
-        if (port == null) port = "3306";
-        if (database == null) database = "vehicle_guard";
-        if (user == null) user = "root";
-        if (password == null) password = "";
+        if (host == null || port == null ||
+            database == null || user == null ||
+            password == null) {
+
+            throw new SQLException(
+                "Database environment variables are missing!"
+            );
+        }
 
         String url = "jdbc:mysql://" + host + ":" + port + "/"
-                + database + "?useSSL=false&allowPublicKeyRetrieval=true";
+                + database + "?sslMode=REQUIRED";
 
         try {
             Class.forName("com.mysql.cj.jdbc.Driver");
         } catch (ClassNotFoundException e) {
-            throw new SQLException("MySQL JDBC Driver not found!", e);
+            throw new SQLException(
+                "MySQL JDBC Driver not found!", e
+            );
         }
 
         return DriverManager.getConnection(url, user, password);
